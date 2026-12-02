@@ -36,13 +36,21 @@ await page.getByRole('tab', { name: '概要' }).focus();
 await page.keyboard.press('ArrowRight'); await page.keyboard.press('ArrowRight');
 ok('03-04 教材: 矢印キーで専門理論へ、パリティの式', (await page.locator('.lesson-body').textContent()).includes('プット・コール・パリティ'));
 // 5) 問題を解く・6) 解説（誤答理由が表示順の記号で並ぶ）。ラウンド3で開始前画面（対象件数・出題順シャッフル）を挟む
+// 即時判定（「回答する」ボタンは廃止）: 選択肢を選ぶと単一選択は即時、複数選択は正解数ぶん選んだ時点で判定される
+const answerCurrent = async () => {
+  for (let i = 0; i < 6; i++) {
+    if (await page.locator('.explanation').count()) return;
+    const opts = page.locator('.option:not(.selected)');
+    if (await opts.count()) await opts.first().click();
+    await page.waitForTimeout(150);
+  }
+  await page.waitForSelector('.explanation');
+};
 await go('#/quiz/lesson/A-01', 'text=開始する');
 await page.getByRole('button', { name: '開始する' }).click();
 await page.waitForSelector('.option');
 const firstOptionText = await page.locator('.option').first().textContent();
-await page.locator('.option').first().click();
-await page.getByRole('button', { name: '回答する' }).click();
-await page.waitForSelector('.explanation');
+await answerCurrent();
 const expl = await page.locator('.explanation').textContent();
 ok('05-06 演習: 解説と誤答理由（A〜D）', /正答 [A-D]/.test(expl) && (await page.locator('.wrong-list li').count()) === 3);
 const nextBtn = page.getByRole('button', { name: '次の問題へ' });
@@ -52,7 +60,7 @@ ok('06b 「次の問題へ」が画面内にある', nb !== null && nb.y + nb.he
 await go('#/quiz/lesson/A-02', 'text=開始する');
 await page.getByRole('button', { name: '開始する' }).click();
 await page.waitForSelector('.option');
-await page.locator('.option').nth(0).click(); await page.getByRole('button', { name: '回答する' }).click(); await page.waitForSelector('.explanation');
+await answerCurrent();
 const correct1 = (await page.locator('.explanation').textContent()).includes('正解（');
 await go('#/quiz/review');
 await page.waitForTimeout(500);
@@ -143,7 +151,7 @@ await page.getByRole('button', { name: 'カードを保存する' }).click();
 await page.waitForSelector('button[aria-label="カードの保存を外す"]');
 await page.getByRole('button', { name: '覚えた' }).click();
 await page.waitForTimeout(300);
-await page.getByRole('button', { name: '条件に戻る' }).click();
+await page.getByRole('button', { name: '中断する' }).click();
 await page.waitForSelector('text=開始方向');
 await page.getByRole('button', { name: /保存したカードのみ/ }).click();
 await page.waitForTimeout(300);

@@ -155,3 +155,40 @@ describe('保存した問題の絞り込み（指令書5.2）', () => {
     expect(filterSavedQuestions(base, state, { domainId: 'all', status: 'due' }).map(q => q.id)).toEqual(['Q-B01-2']);
   });
 });
+
+describe('中断セッションの保存・復元（セッション制の再開）', () => {
+  it('演習セッションはモード別に往復でき、破棄で消える', async () => {
+    const { loadQuizSession, saveQuizSession, clearQuizSession } = await import('../src/pages/QuizPage');
+    const mode = { kind: 'lesson', lessonId: 'A-01' } as const;
+    clearQuizSession(mode);
+    expect(loadQuizSession(mode)).toBeNull();
+    saveQuizSession(mode, { v: 1, questionIds: ['Q-A01-1', 'Q-A01-2'], idx: 1, results: { 'Q-A01-1': { correct: false, selectedIds: ['a'] } }, savedAt: 123 });
+    const back = loadQuizSession(mode);
+    expect(back?.questionIds).toEqual(['Q-A01-1', 'Q-A01-2']);
+    expect(back?.idx).toBe(1);
+    expect(back?.results['Q-A01-1']?.correct).toBe(false);
+    // 別モードには混ざらない
+    expect(loadQuizSession({ kind: 'lesson', lessonId: 'A-02' })).toBeNull();
+    clearQuizSession(mode);
+    expect(loadQuizSession(mode)).toBeNull();
+  });
+  it('壊れた保存値は null として扱う（既存の学習記録には触れない）', async () => {
+    const { loadQuizSession } = await import('../src/pages/QuizPage');
+    localStorage.setItem('flm-quiz-session:{"kind":"review"}', '{broken');
+    expect(loadQuizSession({ kind: 'review' })).toBeNull();
+    localStorage.setItem('flm-quiz-session:{"kind":"review"}', JSON.stringify({ v: 99, questionIds: [] }));
+    expect(loadQuizSession({ kind: 'review' })).toBeNull();
+  });
+  it('単語帳セッションは評価ごと往復できる', async () => {
+    const { loadCardsSession, saveCardsSession, clearCardsSession } = await import('../src/pages/FlashcardsPage');
+    clearCardsSession();
+    expect(loadCardsSession()).toBeNull();
+    saveCardsSession({ v: 1, cardIds: ['FC-A-01-1', 'FC-A-01-2'], idx: 1, evals: { 'FC-A-01-1': 'known' }, direction: 'back', savedAt: 5 });
+    const back = loadCardsSession();
+    expect(back?.cardIds).toHaveLength(2);
+    expect(back?.evals['FC-A-01-1']).toBe('known');
+    expect(back?.direction).toBe('back');
+    clearCardsSession();
+    expect(loadCardsSession()).toBeNull();
+  });
+});

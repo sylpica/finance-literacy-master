@@ -190,6 +190,19 @@ textarea { width: 100%; }
 .explanation .result-ng { color: var(--bad); }
 .score-hero { text-align: left; }
 .score-big { font-size: 2rem; font-weight: 700; }
+/* 結果画面の問題一覧・見直し（セッション制の結果画面） */
+.tag { display: inline-block; padding: 1px 8px; border-radius: 999px; border: 1px solid var(--line-strong); font-size: 0.82em; white-space: nowrap; }
+.tag-correct { border-color: var(--good); color: var(--good); }
+.tag-wrong { border-color: var(--bad); color: var(--bad); }
+.tag-unanswered { color: var(--muted); }
+.tag-bookmark { border-color: var(--accent-2); color: var(--accent-2); }
+.result-list { list-style: none; margin: 10px 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+.result-row { display: flex; gap: 8px; align-items: flex-start; background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius-s); padding: 10px 12px; }
+.result-row .result-prompt { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.result-row button { flex: 0 0 auto; }
+.option.static { cursor: default; width: 100%; box-sizing: border-box; border: 1px solid var(--line); border-radius: var(--radius-s); color: var(--text); font: inherit; }
+.option.static.correct { border-color: var(--good); }
+.option.static.wrong { border-color: var(--bad); }
 
 /* シミュレーターとラボ */
 .num-field { display: flex; align-items: center; gap: 8px; margin: 7px 0; flex-wrap: wrap; }

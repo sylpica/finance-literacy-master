@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { FLASHCARDS, shuffled } from '../content/flashcards';
 import { DOMAINS } from '../content/domains';
 import { LESSONS, lessonById } from '../content/catalog';
@@ -19,6 +19,40 @@ interface Session {
   seed: number;
 }
 
+/** 中断した単語帳セッションの保存形式（端末内 localStorage。自己評価そのものは IndexedDB の
+ *  cardStates に保存済みで、ここには再開に必要な進行状況だけを置く）。 */
+export interface CardsSessionSnapshot {
+  v: 1;
+  cardIds: string[];
+  idx: number;
+  evals: Record<string, CardSelfEval>;
+  direction: Direction;
+  savedAt: number;
+}
+const CARDS_SESSION_KEY = 'flm-cards-session';
+const cardById = new Map(FLASHCARDS.map(c => [c.cardId, c]));
+export function loadCardsSession(): CardsSessionSnapshot | null {
+  try {
+    const raw = localStorage.getItem(CARDS_SESSION_KEY);
+    if (!raw) return null;
+    const s = JSON.parse(raw) as CardsSessionSnapshot;
+    if (s.v !== 1 || !Array.isArray(s.cardIds) || s.cardIds.length === 0 || typeof s.idx !== 'number' || !s.evals) return null;
+    return s;
+  } catch { return null; }
+}
+export function saveCardsSession(snap: CardsSessionSnapshot): void {
+  try { localStorage.setItem(CARDS_SESSION_KEY, JSON.stringify(snap)); } catch { /* 保存できない環境では再開はできない */ }
+}
+export function clearCardsSession(): void {
+  try { localStorage.removeItem(CARDS_SESSION_KEY); } catch { /* noop */ }
+}
+
+type CardResultFilter = 'all' | CardSelfEval | 'unevaluated' | 'bookmarked';
+const CARD_RESULT_FILTERS: { key: CardResultFilter; label: string }[] = [
+  { key: 'all', label: 'すべて' }, { key: 'known', label: '覚えた' }, { key: 'fuzzy', label: 'まだ曖昧' },
+  { key: 'unknown', label: '覚えていない' }, { key: 'unevaluated', label: '未評価' }, { key: 'bookmarked', label: 'ブックマーク' },
+];
+
 /** 単語帳（監査ラウンド3で新設、指令書4章）。
  *  表/裏の開始方向はセッション全体に適用され、開始前に毎回変更できる（設定は端末に保持）。
  *  自己評価は主観評価として cardStates に分離保存し、問題の正答率や復習スケジュールには混算しない。 */
@@ -29,12 +63,21 @@ export function FlashcardsPage({ init, go }: { init: CardsInit; go: (p: string) 
   const [lessonId, setLessonId] = useState<string>(init.kind === 'lesson' ? init.lessonId : 'all');
   const [onlySaved, setOnlySaved] = useState(init.kind === 'saved');
   const [evalFilter, setEvalFilter] = useState<'all' | 'unseen' | 'weak'>(init.kind === 'weak' ? 'weak' : 'all');
-  const [shuffleOn, setShuffleOn] = useState(false);
+  const [shuffleOn, setShuffleOn] = useState(true);
   const [session, setSession] = useState<Session | null>(null);
   const [idx, setIdx] = useState(0);
   const [flipped, setFlipped] = useState(false);
   const [finished, setFinished] = useState(false);
   const [sessionEvals, setSessionEvals] = useState<Record<string, CardSelfEval>>({});
+  // 中断したセッション（設定画面で再開・破棄を選べる）と、結果画面の絞り込み。
+  const [suspendedCards, setSuspendedCards] = useState<CardsSessionSnapshot | null>(() => loadCardsSession());
+  const [resultFilter, setResultFilter] = useState<CardResultFilter>('all');
+  // 進行中セッションは自動保存し、再読込や画面遷移をまたいで再開できるようにする。完了したら消す。
+  useEffect(() => {
+    if (!session) return;
+    if (finished) { clearCardsSession(); return; }
+    saveCardsSession({ v: 1, cardIds: session.cards.map(c => c.cardId), idx, evals: sessionEvals, direction, savedAt: Date.now() });
+  }, [session, idx, sessionEvals, direction, finished]);
 
   const stateByCard = useMemo(() => new Map((state?.cardStates ?? []).map(c => [c.cardId, c])), [state]);
 
@@ -54,9 +97,26 @@ export function FlashcardsPage({ init, go }: { init: CardsInit; go: (p: string) 
     const seed = Date.now();
     const cards = shuffleOn ? shuffled(candidates, `cards-${seed}`) : [...candidates];
     setSession({ cards, seed });
-    setIdx(0); setFlipped(false); setFinished(false); setSessionEvals({});
+    setIdx(0); setFlipped(false); setFinished(false); setSessionEvals({}); setResultFilter('all');
   };
   const endSession = () => { setSession(null); setFinished(false); };
+  // 中断: 進行状況は自動保存されているため、設定画面に戻れば「再開する」から続けられる。
+  const suspendSession = () => {
+    if (session) saveCardsSession({ v: 1, cardIds: session.cards.map(c => c.cardId), idx, evals: sessionEvals, direction, savedAt: Date.now() });
+    setSuspendedCards(loadCardsSession());
+    setSession(null); setFinished(false); setFlipped(false);
+  };
+  const resumeSession = () => {
+    if (!suspendedCards) return;
+    const cards = suspendedCards.cardIds.map(id => cardById.get(id)).filter((c): c is Flashcard => !!c);
+    if (cards.length === 0) { clearCardsSession(); setSuspendedCards(null); return; }
+    setDirection(suspendedCards.direction);
+    setSession({ cards, seed: suspendedCards.savedAt });
+    setIdx(Math.min(suspendedCards.idx, cards.length - 1));
+    setSessionEvals(suspendedCards.evals);
+    setFlipped(false); setFinished(false); setResultFilter('all');
+    setSuspendedCards(null);
+  };
 
   // ---- セッション画面 ----
   if (session) {
@@ -65,16 +125,49 @@ export function FlashcardsPage({ init, go }: { init: CardsInit; go: (p: string) 
       const counts = { known: 0, fuzzy: 0, unknown: 0 } as Record<CardSelfEval, number>;
       for (const v of Object.values(sessionEvals)) counts[v]++;
       const weakCards = session.cards.filter(c => sessionEvals[c.cardId] === 'fuzzy' || sessionEvals[c.cardId] === 'unknown');
+      const resultCounts: Record<CardResultFilter, number> = {
+        all: session.cards.length,
+        known: counts.known, fuzzy: counts.fuzzy, unknown: counts.unknown,
+        unevaluated: session.cards.filter(c => !sessionEvals[c.cardId]).length,
+        bookmarked: session.cards.filter(c => stateByCard.get(c.cardId)?.bookmarked).length,
+      };
+      const filteredCards = session.cards.filter(c => {
+        if (resultFilter === 'all') return true;
+        if (resultFilter === 'bookmarked') return stateByCard.get(c.cardId)?.bookmarked ?? false;
+        if (resultFilter === 'unevaluated') return !sessionEvals[c.cardId];
+        return sessionEvals[c.cardId] === resultFilter;
+      });
       return (
         <main className="cards">
           <h2>単語帳：完了</h2>
           <p>{session.cards.length}枚を学習しました。自己評価（主観）: 覚えた {counts.known}枚／まだ曖昧 {counts.fuzzy}枚／覚えていない {counts.unknown}枚</p>
           <div className="cta-row">
             <button className="primary" onClick={start}>もう一周する</button>
-            {weakCards.length > 0 && <button onClick={() => { setSession({ cards: weakCards, seed: Date.now() }); setIdx(0); setFlipped(false); setFinished(false); setSessionEvals({}); }}>曖昧・覚えていないだけ再学習（{weakCards.length}枚）</button>}
+            {weakCards.length > 0 && <button onClick={() => { setSession({ cards: weakCards, seed: Date.now() }); setIdx(0); setFlipped(false); setFinished(false); setSessionEvals({}); setResultFilter('all'); }}>曖昧・覚えていないだけ再学習（{weakCards.length}枚）</button>}
             <button onClick={endSession}>条件を変える</button>
             <button onClick={() => go('')}>ホームへ</button>
           </div>
+          <section aria-label="セッションの単語一覧">
+            <div className="chip-row" role="group" aria-label="結果の絞り込み">
+              {CARD_RESULT_FILTERS.map(f => (
+                <button key={f.key} className="chip" aria-pressed={resultFilter === f.key} onClick={() => setResultFilter(f.key)}>{f.label}（{resultCounts[f.key]}）</button>
+              ))}
+            </div>
+            {filteredCards.length === 0
+              ? <p>該当する単語がありません。</p>
+              : <ul className="result-list">
+                  {filteredCards.map(c => {
+                    const ev = sessionEvals[c.cardId];
+                    return (
+                      <li key={c.cardId} className="result-row">
+                        <span className="tag">{ev ? EVAL_LABELS[ev] : '未評価'}</span>
+                        {stateByCard.get(c.cardId)?.bookmarked && <span className="tag tag-bookmark">★</span>}
+                        <span className="result-prompt"><b>{c.term}</b><br /><span className="meta">{c.definition}</span></span>
+                      </li>
+                    );
+                  })}
+                </ul>}
+          </section>
         </main>
       );
     }
@@ -146,7 +239,8 @@ export function FlashcardsPage({ init, go }: { init: CardsInit; go: (p: string) 
           <button onClick={() => { setIdx(0); setFlipped(false); }}>最初から</button>
           <button onClick={() => go(`lesson/${card.lessonId}`)}>教材を開く</button>
           <button onClick={() => go(`quiz/lesson/${card.lessonId}`)}>この教材の問題</button>
-          <button onClick={endSession}>条件に戻る</button>
+          <button onClick={suspendSession}>中断する</button>
+          <button onClick={() => setFinished(true)}>終了する</button>
         </div>
         <p className="meta">出典: {card.sources.map(s => s.title).join('、')} ／ 自己評価は正答率とは別の主観記録で、復習スケジュールには混算しません。</p>
       </main>
@@ -158,6 +252,15 @@ export function FlashcardsPage({ init, go }: { init: CardsInit; go: (p: string) 
   return (
     <main className="cards">
       <h2>単語帳</h2>
+      {suspendedCards && (
+        <section className="panel" aria-label="中断したセッション">
+          <p>中断したセッションがあります（{suspendedCards.cardIds.length}枚中 {Object.keys(suspendedCards.evals).length}枚評価済み）。続きから再開できます。</p>
+          <div className="cta-row">
+            <button className="primary" onClick={resumeSession}>再開する</button>
+            <button onClick={() => { clearCardsSession(); setSuspendedCards(null); }}>破棄する</button>
+          </div>
+        </section>
+      )}
       <section className="panel">
         <h3>開始方向</h3>
         <div className="cta-row" role="group" aria-label="表から開始か裏から開始か">
