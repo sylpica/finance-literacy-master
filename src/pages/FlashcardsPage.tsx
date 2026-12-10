@@ -61,8 +61,9 @@ export function FlashcardsPage({ init, go }: { init: CardsInit; go: (p: string) 
   const [direction, setDirection] = useState<Direction>(readDirection);
   const [domainId, setDomainId] = useState<string>(init.kind === 'domain' ? init.domainId : 'all');
   const [lessonId, setLessonId] = useState<string>(init.kind === 'lesson' ? init.lessonId : 'all');
-  const [onlySaved, setOnlySaved] = useState(init.kind === 'saved');
-  const [evalFilter, setEvalFilter] = useState<'all' | 'unseen' | 'weak'>(init.kind === 'weak' ? 'weak' : 'all');
+  // 開始条件の状態フィルタ（追加要件N8: 自己評価3段階・未評価・保存を複数選択（和集合）、空の選択はすべて）
+  type StateKey = CardSelfEval | 'unseen' | 'saved';
+  const [stateSel, setStateSel] = useState<StateKey[]>(init.kind === 'weak' ? ['fuzzy', 'unknown'] : init.kind === 'saved' ? ['saved'] : []);
   const [shuffleOn, setShuffleOn] = useState(true);
   const [session, setSession] = useState<Session | null>(null);
   const [idx, setIdx] = useState(0);
@@ -81,15 +82,23 @@ export function FlashcardsPage({ init, go }: { init: CardsInit; go: (p: string) 
 
   const stateByCard = useMemo(() => new Map((state?.cardStates ?? []).map(c => [c.cardId, c])), [state]);
 
-  const candidates = useMemo(() => FLASHCARDS.filter(c => {
+  const scopedCards = useMemo(() => FLASHCARDS.filter(c => {
     if (domainId !== 'all' && c.domainId !== domainId) return false;
     if (lessonId !== 'all' && c.lessonId !== lessonId) return false;
-    const cs = stateByCard.get(c.cardId);
-    if (onlySaved && !cs?.bookmarked) return false;
-    if (evalFilter === 'unseen' && cs?.selfEval) return false;
-    if (evalFilter === 'weak' && !(cs?.selfEval === 'fuzzy' || cs?.selfEval === 'unknown')) return false;
     return true;
-  }), [domainId, lessonId, onlySaved, evalFilter, stateByCard]);
+  }), [domainId, lessonId]);
+
+  const stateHit = (c: Flashcard, k: StateKey): boolean => {
+    const cs = stateByCard.get(c.cardId);
+    if (k === 'saved') return cs?.bookmarked ?? false;
+    if (k === 'unseen') return !cs?.selfEval;
+    return cs?.selfEval === k;
+  };
+  const stateCount = (k: StateKey) => scopedCards.filter(c => stateHit(c, k)).length;
+
+  const candidates = useMemo(() => scopedCards.filter(c =>
+    stateSel.length === 0 || stateSel.some(k => stateHit(c, k)),
+  ), [scopedCards, stateSel, stateByCard]); // eslint-disable-line react-hooks/exhaustive-deps
 
   if (!state) return <main><h2>単語帳</h2><p>読み込み中…</p></main>;
 
@@ -282,15 +291,15 @@ export function FlashcardsPage({ init, go }: { init: CardsInit; go: (p: string) 
             </select>
           </label>
         </div>
+        <div className="chip-row" role="group" aria-label="自己評価・保存の絞り込み（複数選択可）">
+          <button className="chip" aria-pressed={stateSel.length === 0} onClick={() => setStateSel([])}>すべて</button>
+          {(Object.keys(EVAL_LABELS) as CardSelfEval[]).map(ev => (
+            <button key={ev} className="chip" aria-pressed={stateSel.includes(ev)} onClick={() => setStateSel(stateSel.includes(ev) ? stateSel.filter(x => x !== ev) : [...stateSel, ev])}>{EVAL_LABELS[ev]}（{stateCount(ev)}）</button>
+          ))}
+          <button className="chip" aria-pressed={stateSel.includes('unseen')} onClick={() => setStateSel(stateSel.includes('unseen') ? stateSel.filter(x => x !== 'unseen') : [...stateSel, 'unseen'])}>未評価（{stateCount('unseen')}）</button>
+          <button className="chip" aria-pressed={stateSel.includes('saved')} onClick={() => setStateSel(stateSel.includes('saved') ? stateSel.filter(x => x !== 'saved') : [...stateSel, 'saved'])}>{stateSel.includes('saved') ? '★' : '☆'} 保存したカードのみ（{stateCount('saved')}）</button>
+        </div>
         <div className="chip-row">
-          <button className="chip" aria-pressed={onlySaved} onClick={() => setOnlySaved(v => !v)}>{onlySaved ? '★ 保存したカードのみ' : '☆ 保存したカードのみ'}</button>
-          <label>自己評価
-            <select value={evalFilter} onChange={e => setEvalFilter(e.target.value as typeof evalFilter)}>
-              <option value="all">すべて</option>
-              <option value="unseen">未学習のみ</option>
-              <option value="weak">曖昧・覚えていない</option>
-            </select>
-          </label>
           <button className="chip" aria-pressed={shuffleOn} onClick={() => setShuffleOn(v => !v)}>シャッフル: {shuffleOn ? 'ON' : 'OFF'}</button>
         </div>
         {candidates.length === 0

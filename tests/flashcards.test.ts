@@ -3,7 +3,7 @@ import { FLASHCARDS, shuffled } from '../src/content/flashcards';
 import { LESSONS } from '../src/content/catalog';
 import { splitParagraphs } from '../src/pages/LessonPage';
 import { parseBackup } from '../src/store/db';
-import { selectQuestions, filterSavedQuestions } from '../src/pages/QuizPage';
+import { selectQuestions, filterSavedQuestions, applyQuizOrder } from '../src/pages/QuizPage';
 
 // 監査ラウンド3（徹底使用監査・学習体験改革）の受入テスト群
 
@@ -143,16 +143,42 @@ describe('保存した問題の絞り込み（指令書5.2）', () => {
     ],
   };
   it('分野で絞れる', () => {
-    expect(filterSavedQuestions(base, state, { domainId: 'A', status: 'all' }).map(q => q.id)).toEqual(['Q-A01-1']);
+    expect(filterSavedQuestions(base, state, { domainIds: ['A'], statuses: [] }).map(q => q.id)).toEqual(['Q-A01-1']);
   });
   it('未回答は回答履歴のない問題だけ', () => {
-    expect(filterSavedQuestions(base, state, { domainId: 'all', status: 'unanswered' }).map(q => q.id)).toEqual(['Q-C01-1']);
+    expect(filterSavedQuestions(base, state, { domainIds: [], statuses: ['unanswered'] }).map(q => q.id)).toEqual(['Q-C01-1']);
   });
   it('誤答は直近の回答が誤答の問題だけ（立て直し済みは含まない）', () => {
-    expect(filterSavedQuestions(base, state, { domainId: 'all', status: 'wrong' }).map(q => q.id)).toEqual(['Q-B01-2']);
+    expect(filterSavedQuestions(base, state, { domainIds: [], statuses: ['wrong'] }).map(q => q.id)).toEqual(['Q-B01-2']);
   });
   it('期限は dueAt が到来した問題だけ', () => {
-    expect(filterSavedQuestions(base, state, { domainId: 'all', status: 'due' }).map(q => q.id)).toEqual(['Q-B01-2']);
+    expect(filterSavedQuestions(base, state, { domainIds: [], statuses: ['due'] }).map(q => q.id)).toEqual(['Q-B01-2']);
+  });
+  it('状態は複数選択で和集合になる（追加要件N8）', () => {
+    expect(filterSavedQuestions(base, state, { domainIds: [], statuses: ['unanswered', 'wrong'] }).map(q => q.id)).toEqual(['Q-B01-2', 'Q-C01-1']);
+  });
+  it('分野も複数選択で和集合になる（追加要件N8）', () => {
+    expect(filterSavedQuestions(base, state, { domainIds: ['A', 'C'], statuses: [] }).map(q => q.id)).toEqual(['Q-A01-1', 'Q-C01-1']);
+  });
+});
+
+describe('出題順の適用（追加要件N3）', () => {
+  const qs = selectQuestions({ kind: 'lesson', lessonId: 'A-01' }, null);
+  it('易しい順は難易度昇順に並び、集合は不変', () => {
+    const out = applyQuizOrder(qs, 'easy', 'seed-test');
+    expect(out.map(q => q.id).sort()).toEqual(qs.map(q => q.id).sort());
+    const lv = out.map(q => q.difficulty);
+    expect(lv).toEqual([...lv].sort((a, b) => a - b));
+  });
+  it('難しい順は難易度降順に並び、集合は不変', () => {
+    const out = applyQuizOrder(qs, 'hard', 'seed-test');
+    expect(out.map(q => q.id).sort()).toEqual(qs.map(q => q.id).sort());
+    const lv = out.map(q => q.difficulty);
+    expect(lv).toEqual([...lv].sort((a, b) => b - a));
+  });
+  it('そのままは元の順序を保持し、シャッフルは集合を変えない', () => {
+    expect(applyQuizOrder(qs, 'asis', 'seed-test').map(q => q.id)).toEqual(qs.map(q => q.id));
+    expect(applyQuizOrder(qs, 'shuffle', 'seed-test').map(q => q.id).sort()).toEqual(qs.map(q => q.id).sort());
   });
 });
 

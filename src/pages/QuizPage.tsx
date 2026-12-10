@@ -39,22 +39,37 @@ export function selectQuestions(mode: QuizMode, state: { schedule: { questionId:
   }
 }
 
-export type SavedFilter = { domainId: string; status: 'all' | 'unanswered' | 'wrong' | 'due' };
+export type SavedStatus = 'unanswered' | 'wrong' | 'due';
+export type SavedFilter = { domainIds: string[]; statuses: SavedStatus[] };
 
 /** 保存した問題への絞り込み（指令書5.2: 分野・回答状態・復習期限と合理的に組み合わせる）。
- *  状態の定義は review モードと揃える: 誤答 = 直近の回答が誤答、期限 = スケジュールの dueAt が到来。 */
+ *  状態の定義は review モードと揃える: 誤答 = 直近の回答が誤答、期限 = スケジュールの dueAt が到来。
+ *  分野・状態とも複数選択（和集合）で、空の選択は「すべて」を意味する（追加要件N8）。 */
 export function filterSavedQuestions(base: Question[], state: { schedule: { questionId: string; dueAt: number }[]; attempts: { questionId: string; correct: boolean; answeredAt: number }[] } | null, f: SavedFilter): Question[] {
   const now = Date.now();
   const latest = new Map<string, boolean>();
   for (const a of [...(state?.attempts ?? [])].sort((x, y) => x.answeredAt - y.answeredAt)) latest.set(a.questionId, a.correct);
   const dueAt = new Map((state?.schedule ?? []).map(s => [s.questionId, s.dueAt]));
+  const statusHit = (q: Question, s: SavedStatus): boolean =>
+    s === 'unanswered' ? !latest.has(q.id) : s === 'wrong' ? latest.get(q.id) === false : (dueAt.get(q.id) ?? Infinity) <= now;
   return base.filter(q => {
-    if (f.domainId !== 'all' && lessonById.get(q.lessonId)?.domainId !== f.domainId) return false;
-    if (f.status === 'unanswered') return !latest.has(q.id);
-    if (f.status === 'wrong') return latest.get(q.id) === false;
-    if (f.status === 'due') return (dueAt.get(q.id) ?? Infinity) <= now;
+    if (f.domainIds.length > 0 && !f.domainIds.includes(lessonById.get(q.lessonId)?.domainId ?? '')) return false;
+    if (f.statuses.length > 0 && !f.statuses.some(s => statusHit(q, s))) return false;
     return true;
   });
+}
+
+export type QuizOrder = 'shuffle' | 'easy' | 'hard' | 'asis';
+
+/** 出題順の適用（追加要件N3）。易しい順・難しい順では同レベル内をシャッフルする。
+ *  集合は変えず順序だけを変える。'asis' はモード本来の順序（教材順・復習の期限順など）。 */
+export function applyQuizOrder(list: Question[], order: QuizOrder, seed: string): Question[] {
+  if (order === 'asis' || list.length < 2) return [...list];
+  if (order === 'shuffle') return shuffledOptions(list, seed);
+  const groups = new Map<number, Question[]>();
+  for (const q of list) { const g = groups.get(q.difficulty) ?? []; g.push(q); groups.set(q.difficulty, g); }
+  const levels = [...groups.keys()].sort((a, b) => (order === 'easy' ? a - b : b - a));
+  return levels.flatMap(lv => shuffledOptions(groups.get(lv)!, `${seed}-lv${lv}`));
 }
 
 /** 選択肢の表示順のシード。再挑戦のたびに順序が変わるよう、その問題の過去の回答数を含める（監査 P3-5: 位置の記憶で正答できた）。 */
@@ -104,14 +119,16 @@ export function QuizPage({ mode, go }: { mode: QuizMode; go: (path: string) => v
   // 回答のたびに state が更新されても、進行中のセッションの出題は変えない。
   const [questions, setQuestions] = useState<Question[] | null>(null);
   const [prior, setPrior] = useState<Map<string, number>>(new Map());
-  // 開始前画面（監査ラウンド3）: 出題順シャッフルを選んでから開始する。単一問題モードは直接開始。
-  // シャッフルは既定ON（毎回の開始時にシードを引き直す）。復習モードだけは期限順が間隔反復の
-  // 設計そのものなので既定OFFのままにする（トグルでONにできる）。
+  // 開始前画面（監査ラウンド3）: 並び順と難易度を選んでから開始する。単一問題モードは直接開始。
+  // 並び順の既定はシャッフル（開始時にシードを引き直す）。復習モードだけは期限の古い順が
+  // 間隔反復の設計そのものなので既定を「そのまま」にする（並び順チップで変更できる）。
   const [started, setStarted] = useState(mode.kind === 'single');
-  const [orderShuffle, setOrderShuffle] = useState(mode.kind !== 'review');
+  const [orderMode, setOrderMode] = useState<QuizOrder>(mode.kind === 'review' ? 'asis' : 'shuffle');
+  // 難易度の絞り込み（追加要件N3/N8: 複数選択・和集合、空の選択は全レベル）。
+  const [diffSel, setDiffSel] = useState<number[]>([]);
   // 保存した問題モードの絞り込み（開始前に選ぶ。開始＝セッション確定で、途中では変えない）
-  const [savedDomain, setSavedDomain] = useState('all');
-  const [savedStatus, setSavedStatus] = useState<SavedFilter['status']>('all');
+  const [savedDomainSel, setSavedDomainSel] = useState<string[]>([]);
+  const [savedStatusSel, setSavedStatusSel] = useState<SavedStatus[]>([]);
   // 中断したセッション（このモード分）。開始前画面で再開・破棄を選べる。
   const [suspended, setSuspended] = useState<QuizSessionSnapshot | null>(() => (mode.kind === 'single' ? null : loadQuizSession(mode)));
   const [results, setResults] = useState<Record<string, SessionResult>>({});
@@ -120,8 +137,8 @@ export function QuizPage({ mode, go }: { mode: QuizMode; go: (path: string) => v
   const [reviewId, setReviewId] = useState<string | null>(null);
   useEffect(() => {
     if (state && questions === null && started) {
-      const picked = selectQuestions(mode, state);
-      setQuestions(orderShuffle && picked.length > 1 ? shuffledOptions(picked, `order-${mode.kind}-${Date.now()}`) : picked);
+      const picked = selectQuestions(mode, state).filter(q => diffSel.length === 0 || diffSel.includes(q.difficulty));
+      setQuestions(applyQuizOrder(picked, orderMode, `order-${mode.kind}-${Date.now()}`));
       const m = new Map<string, number>(); for (const a of state.attempts) m.set(a.questionId, (m.get(a.questionId) ?? 0) + 1); setPrior(m);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -143,12 +160,15 @@ export function QuizPage({ mode, go }: { mode: QuizMode; go: (path: string) => v
   if (!state) return <main><h2>問題演習</h2><p>読み込み中…</p></main>;
   if (!started) {
     const savedBase = mode.kind === 'saved' ? selectQuestions(mode, state) : null;
-    const savedFiltered = savedBase ? filterSavedQuestions(savedBase, state, { domainId: savedDomain, status: savedStatus }) : null;
-    const count = savedFiltered ? savedFiltered.length : selectQuestions(mode, state).length;
+    const savedFiltered = savedBase ? filterSavedQuestions(savedBase, state, { domainIds: savedDomainSel, statuses: savedStatusSel }) : null;
+    const baseList = savedFiltered ?? selectQuestions(mode, state);
+    const effDiff = diffSel.length > 0 ? diffSel : [1, 2, 3];
+    const visibleList = baseList.filter(q => effDiff.includes(q.difficulty));
+    const count = visibleList.length;
     const title = mode.kind === 'lesson' ? '教材の演習' : mode.kind === 'domain' ? `分野 ${mode.domainId} の演習` : mode.kind === 'review' ? '復習' : mode.kind === 'weak' ? '弱点復習' : mode.kind === 'saved' ? '保存した問題' : 'ランダム演習';
     const begin = () => {
       if (savedFiltered) {
-        setQuestions(orderShuffle && savedFiltered.length > 1 ? shuffledOptions(savedFiltered, `order-saved-${Date.now()}`) : savedFiltered);
+        setQuestions(applyQuizOrder(visibleList, orderMode, `order-saved-${Date.now()}`));
         const m = new Map<string, number>(); for (const a of state.attempts) m.set(a.questionId, (m.get(a.questionId) ?? 0) + 1); setPrior(m);
       }
       setResults({}); setFinished(false); setResultFilter('all'); setReviewId(null);
@@ -167,6 +187,14 @@ export function QuizPage({ mode, go }: { mode: QuizMode; go: (path: string) => v
       setSuspended(null); setStarted(true);
     };
     const savedDomains = savedBase ? [...new Set(savedBase.map(q => lessonById.get(q.lessonId)?.domainId).filter((d): d is NonNullable<typeof d> => !!d))] : [];
+    const toggleIn = <T,>(arr: T[], v: T, set: (a: T[]) => void) => set(arr.includes(v) ? arr.filter(x => x !== v) : [...arr, v]);
+    const savedDomainFiltered = savedBase ? filterSavedQuestions(savedBase, state, { domainIds: savedDomainSel, statuses: [] }) : [];
+    const statusCount = (s: SavedStatus) => filterSavedQuestions(savedDomainFiltered, state, { domainIds: [], statuses: [s] }).length;
+    const emptyMessage = mode.kind === 'saved'
+      ? '保存した問題がまだありません。演習中に問題の ☆ を押すと保存でき、ここでまとめて解けます。'
+      : mode.kind === 'review' || mode.kind === 'weak'
+        ? '対象の問題がありません。教材の問題を解くと、間違えた問題と復習期限の問題がここに出ます。'
+        : '対象の問題がありません。';
     return (
       <main className="quiz">
         <h2>{title}</h2>
@@ -179,34 +207,48 @@ export function QuizPage({ mode, go }: { mode: QuizMode; go: (path: string) => v
             </div>
           </section>
         )}
-        {count === 0
-          ? <p>{mode.kind === 'saved' && savedBase && savedBase.length > 0 ? '絞り込みに一致する保存した問題がありません。条件を変えてください。' : mode.kind === 'saved' ? '保存した問題がまだありません。演習中に問題の ☆ を押すと保存でき、ここでまとめて解けます。' : mode.kind === 'review' || mode.kind === 'weak' ? '対象の問題がありません。教材の問題を解くと、間違えた問題と復習期限の問題がここに出ます。' : '対象の問題がありません。'}</p>
-          : <>
-              <p>対象 {count}問</p>
-              {mode.kind === 'saved' && (
-                <div className="chip-row">
-                  <label>分野
-                    <select value={savedDomain} onChange={e => setSavedDomain(e.target.value)}>
-                      <option value="all">全分野</option>
-                      {savedDomains.map(d => <option key={d} value={d}>{d}</option>)}
-                    </select>
-                  </label>
-                  <label>状態
-                    <select value={savedStatus} onChange={e => setSavedStatus(e.target.value as SavedFilter['status'])}>
-                      <option value="all">すべて</option>
-                      <option value="unanswered">未回答</option>
-                      <option value="wrong">直近が誤答</option>
-                      <option value="due">復習期限が到来</option>
-                    </select>
-                  </label>
-                </div>
+        {baseList.length === 0 && savedBase !== null && savedBase.length === 0
+          ? <p>{emptyMessage}</p>
+          : baseList.length === 0 && savedBase === null
+            ? <p>{emptyMessage}</p>
+            : <>
+              {mode.kind === 'saved' && savedBase && savedBase.length > 0 && (
+                <>
+                  <div className="chip-row" role="group" aria-label="分野の絞り込み（複数選択可）">
+                    <span className="meta">分野</span>
+                    <button className="chip" aria-pressed={savedDomainSel.length === 0} onClick={() => setSavedDomainSel([])}>全分野</button>
+                    {savedDomains.map(d => (
+                      <button key={d} className="chip" aria-pressed={savedDomainSel.includes(d)} onClick={() => toggleIn(savedDomainSel, d, setSavedDomainSel)}>{d}分野（{savedBase.filter(q => lessonById.get(q.lessonId)?.domainId === d).length}）</button>
+                    ))}
+                  </div>
+                  <div className="chip-row" role="group" aria-label="状態の絞り込み（複数選択可）">
+                    <span className="meta">状態</span>
+                    <button className="chip" aria-pressed={savedStatusSel.length === 0} onClick={() => setSavedStatusSel([])}>すべて</button>
+                    {([['unanswered', '未回答'], ['wrong', '直近が誤答'], ['due', '復習期限が到来']] as [SavedStatus, string][]).map(([s, label]) => (
+                      <button key={s} className="chip" aria-pressed={savedStatusSel.includes(s)} onClick={() => toggleIn(savedStatusSel, s, setSavedStatusSel)}>{label}（{statusCount(s)}）</button>
+                    ))}
+                  </div>
+                </>
               )}
-              <div className="chip-row">
-                <button className="chip" aria-pressed={orderShuffle} onClick={() => setOrderShuffle(v => !v)}>出題順シャッフル: {orderShuffle ? 'ON' : 'OFF'}</button>
+              <div className="chip-row" role="group" aria-label="難易度の絞り込み（複数選択可）">
+                <span className="meta">難易度</span>
+                {[1, 2, 3].map(lv => (
+                  <button key={lv} className="chip" aria-pressed={effDiff.includes(lv)} onClick={() => setDiffSel(effDiff.includes(lv) ? effDiff.filter(x => x !== lv) : [...effDiff, lv])}>Lv{lv}（{baseList.filter(q => q.difficulty === lv).length}）</button>
+                ))}
               </div>
-              {mode.kind === 'review' && orderShuffle && <p className="meta">シャッフルONのため、復習の基本である期限の古い順ではなくランダムな順序で出題します。</p>}
-              {mode.kind === 'review' && !orderShuffle && <p className="meta">復習は期限の古い順が基本です。シャッフルONにすると期限順を崩して出題します。</p>}
-              <button className="primary" onClick={begin}>開始する</button>
+              <div className="chip-row" role="group" aria-label="並び順">
+                <span className="meta">並び順</span>
+                {([['shuffle', 'シャッフル'], ['easy', '易しい順'], ['hard', '難しい順'], ['asis', 'そのまま']] as [QuizOrder, string][]).map(([o, label]) => (
+                  <button key={o} className="chip" aria-pressed={orderMode === o} onClick={() => setOrderMode(o)}>{label}</button>
+                ))}
+              </div>
+              {mode.kind === 'review' && orderMode === 'shuffle' && <p className="meta">シャッフルを選んだため、復習の基本である期限の古い順ではなくランダムな順序で出題します。</p>}
+              {mode.kind === 'review' && orderMode === 'asis' && <p className="meta">復習は期限の古い順が基本です。並び順を変えると期限順を崩して出題します。</p>}
+              {mode.kind === 'review' && (orderMode === 'easy' || orderMode === 'hard') && <p className="meta">難易度順のため、復習の基本である期限の古い順ではありません。</p>}
+              <p>対象 {count}問</p>
+              {count === 0
+                ? <p>絞り込みに一致する問題がありません。条件を変えてください。</p>
+                : <button className="primary" onClick={begin}>開始する</button>}
             </>}
         <p><button onClick={() => go('')}>教材一覧へ</button></p>
       </main>
@@ -350,7 +392,7 @@ export function QuizPage({ mode, go }: { mode: QuizMode; go: (path: string) => v
         <div className="progress quiz-progress" role="progressbar" aria-label="演習の進み具合" aria-valuemin={1} aria-valuemax={questions.length} aria-valuenow={idx + 1}>
           <div className="progress-fill" style={{ width: `${((idx + 1) / questions.length) * 100}%` }} />
         </div>
-        <p className="meta">{modeTitle} {idx + 1}/{questions.length}・正解 {questions.filter(x => results[x.id]?.correct).length} ／ <button className="linklike" onClick={() => go(`lesson/${q.lessonId}`)}>{q.lessonId} {lesson?.title ?? ''}</button> ／ 難易度{q.difficulty}・{SKILL_LABELS[q.skill] ?? q.skill}
+        <p className="meta">{modeTitle} {idx + 1}/{questions.length}・正解 {questions.filter(x => results[x.id]?.correct).length} ／ <button className="linklike" onClick={() => go(`lesson/${q.lessonId}`)}>{q.lessonId} {lesson?.title ?? ''}</button> ／ <span className="tag">Lv{q.difficulty}</span> {SKILL_LABELS[q.skill] ?? q.skill}
           {' '}<button className="chip" onClick={() => void toggleQuestionBookmark(q.id)} aria-pressed={qBookmarked} aria-label={qBookmarked ? 'この問題の保存を外す' : 'この問題を保存する'}>{qBookmarked ? '★ 保存済み' : '☆ 保存'}</button>
           {mode.kind !== 'single' && idx + 1 < questions.length && <button className="chip" onClick={reshuffleRemaining}>残りを再シャッフル</button>}
         </p>
