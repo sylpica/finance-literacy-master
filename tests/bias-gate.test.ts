@@ -11,10 +11,12 @@ import type { Question } from '../src/types';
  * 「知識がなくても受験テクニックだけで解ける手がかり」が再発したら失敗する。
  * 是正が必要になった場合は、正解文・問題文・解説・キーを変えず、誤答選択肢の文面だけを調整すること。
  *
- * 数値の中央値だけは性質が異なる: 本アプリの数値選択肢は「誤答理由（wrongExplanations）が
- * 特定の計算ミスと1対1に対応する値」で構成され、正解値が誤りの値どうしの間に来やすい構造がある。
- * 値をばらすと誤答理由が嘘になり、検算済みという教材の前提も崩れるため、是正対象にはせず、
- * 悪化検知のトリップワイヤ（90%）として監視だけを行う（2026-12-10 計測: 81.3%）。
+ * 数値の中央値については、当初は「誤答理由（wrongExplanations）が特定の計算ミスと1対1に
+ * 対応する値」を崩すとして見送ったが、2026-12-10 のユーザー指示で、誤答値の変更と
+ * 誤答理由の書き換えをセットで行う是正を実施した（15問の誤答値を端寄りに移し、
+ * 新しい値が導かれる計算ミスとして筋の通る理由へ書き換え）。
+ * 是正前 81.3%（39/48）→ 是正後 50.0%（24/48、正解順位 [最小12, 2番目15, 3番目9, 最大12]）。
+ * 4択の偶然水準は50%であり、ゲートは偶然水準＋5ポイントの55%を上限として本項目も失敗判定に含める。
  */
 const FILES: Record<string, Question[]> = { questions1: QUESTIONS_1, questions2: QUESTIONS_2, questions3: QUESTIONS_3, questions4: QUESTIONS_4, questions5: QUESTIONS_5 };
 const ASSERT_WORDS = ['必ず', '全て', 'すべて', '絶対', '決して', 'のみ', '常に', '一切', '完全', '全員', 'どんな', 'いかなる'];
@@ -81,7 +83,7 @@ describe('出題バイアスゲート（N11 推論容易性）', () => {
     }
     expect(cSum / singles.length - wSum / singles.length).toBeLessThanOrEqual(0.03);
   });
-  it('数値選択肢: 正解の中央値率は監視トリップワイヤ90%以下（構造的性質のため監視のみ）', () => {
+  it('数値選択肢: 正解の中央値率が55%以下（偶然水準50%＋余裕5ポイント、2026-12-10是正済み）', () => {
     let n = 0, mid = 0;
     for (const q of singles) {
       const vals = q.options.map(o => numVal(o.text));
@@ -93,6 +95,6 @@ describe('出題バイアスゲート（N11 推論容易性）', () => {
       }
     }
     expect(n).toBeGreaterThan(0);
-    expect(mid / n).toBeLessThanOrEqual(0.9);
+    expect(mid / n).toBeLessThanOrEqual(0.55);
   });
 });
